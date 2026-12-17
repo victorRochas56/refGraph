@@ -37,7 +37,9 @@ std::unordered_map<std::filesystem::path, std::vector<DeclRange>> declRanges;
                     // symbol -> symbols referenced inside its declaration body
 std::unordered_map<std::string, std::set<std::string>> uses;
 
-std::string identifier = "struct";
+std::string keyword = "struct";
+std::string separator = " ";
+std::string identifier = "struct ";     // keyword + separator, as reported in the JSON
 std::filesystem::path rootPath;
 bool jsonOutput = false;
                     // only files whose relative path matches are scanned
@@ -46,12 +48,6 @@ std::optional<std::regex> fileFilter;
 static bool isIdentChar(char c)
 {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
-}
-
-static bool isIdentifier(const std::string& s)
-{
-    return !s.empty() && !std::isdigit(static_cast<unsigned char>(s[0])) &&
-           std::all_of(s.begin(), s.end(), isIdentChar);
 }
 
 // Replaces comments and string/char literals with spaces, keeping newlines and offsets,
@@ -120,19 +116,118 @@ static std::size_t findBodyEnd(const std::string& s, std::size_t open)
     return s.size();
 }
 
+static bool isBlank(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+}
+
+static std::size_t skipBlanks(const std::string& s, std::size_t i)
+{
+    while(i < s.size() && isBlank(s[i]))
+        i++;
+    return i;
+}
+
+// offset just past the bracket matching the '(' or '[' at `open`, or npos if a ';' or '{'
+// comes first (decorations never contain those, so it was not one)
+static std::size_t skipBalanced(const std::string& s, std::size_t open)
+{
+    const char o = s[open];
+    const char c = (o == '(') ? ')' : ']';
+    int depth = 0;
+    for(std::size_t i = open; i < s.size(); i++)
+    {
+        if(s[i] == o)
+            depth++;
+        else if(s[i] == c && --depth == 0)
+            return i + 1;
+        else if(s[i] == ';' || s[i] == '{')
+            break;
+    }
+    return std::string::npos;
+}
+
+// What an export macro conventionally looks like: MYLIB_API, Q_DECL_EXPORT
+static bool looksLikeMacro(const std::string& s)
+{
+    return std::any_of(s.begin(), s.end(), [](unsigned char c) { return std::isupper(c); }) &&
+           std::none_of(s.begin(), s.end(), [](unsigned char c) { return std::islower(c); });
+}
+
+// Parses what follows the keyword at `i`: optional decorations, the name, then '{', "final"
+// or a base clause. Decorations are all-caps macros (MYLIB_API), anything followed by
+// parentheses (alignas(16), __declspec(dllexport), __attribute__((...)), EXPORT(x)) and
+// [[attributes]]. On success sets `name`, `namePos` and `open` (the body's '{').
+// Fails for forward declarations, "struct Foo foo{}", "struct Foo make() {}", "class A::B {}".
+static bool parseDeclaration(const std::string& s, std::size_t i,
+                             std::string& name, std::size_t& namePos, std::size_t& open)
+{
+    for(;;)
+    {
+        i = skipBlanks(s, i);
+        if(i >= s.size())
+            return false;
+        if(s.compare(i, 2, "[[") == 0)
+        {
+            if((i = skipBalanced(s, i)) == std::string::npos)
+                return false;
+            continue;
+        }
+        if(!isIdentChar(s[i]) || std::isdigit(static_cast<unsigned char>(s[i])))
+            return false;
+
+        const std::size_t start = i;
+        while(i < s.size() && isIdentChar(s[i]))
+            i++;
+        const std::string token = s.substr(start, i - start);
+        const std::size_t next = skipBlanks(s, i);
+        if(next >= s.size())
+            return false;
+
+        if(s[next] == '(')
+        {
+            if((i = skipBalanced(s, next)) == std::string::npos)
+                return false;
+            continue;
+        }
+
+        const bool finalFollows = s.compare(next, 5, "final") == 0 &&
+                                  (next + 5 >= s.size() || !isIdentChar(s[next + 5]));
+        const bool baseFollows = s[next] == ':' && s.compare(next, 2, "::") != 0;
+        if(s[next] == '{' || baseFollows || finalFollows)
+        {
+            // a definition reaches '{' before any ';'
+            open = s.find_first_of("{;", next);
+            if(open == std::string::npos || s[open] != '{')
+                return false;
+            name = token;
+            namePos = start;
+            return true;
+        }
+
+        // not the name, so it must decorate the name that follows
+        if(!looksLikeMacro(token) || !isIdentChar(s[next]))
+            return false;
+        i = next;
+    }
+}
+
 void findDeclarations(const std::filesystem::path& file)
 {
     std::string content;
     if(!readStripped(file, content))
         return;
 
+    // a whitespace separator matches any run of whitespace ("class\n  Foo")
+    const bool blankSeparator = !separator.empty() && std::all_of(separator.begin(), separator.end(), isBlank);
+
     // running line counter, pos only ever moves forward
     uint32_t line = 1;
     std::size_t lineCursor = 0;
 
-    for(std::size_t pos = content.find(identifier);
+    for(std::size_t pos = content.find(keyword);
         pos != std::string::npos;
-        pos = content.find(identifier, pos + identifier.size()))
+        pos = content.find(keyword, pos + keyword.size()))
     {
         line += std::count(content.begin() + lineCursor, content.begin() + pos, '\n');
         lineCursor = pos;
@@ -141,21 +236,20 @@ void findDeclarations(const std::filesystem::path& file)
         if(pos > 0 && isIdentChar(content[pos - 1]))
             continue;
 
-        const std::size_t nameStart = pos + identifier.size();
-        std::size_t nameEnd = nameStart;
-        while(nameEnd < content.size() && isIdentChar(content[nameEnd]))
-            nameEnd++;
-        const std::string symbol = content.substr(nameStart, nameEnd - nameStart);
-        if(!isIdentifier(symbol))
+        std::size_t after = pos + keyword.size();
+        if(blankSeparator)
+        {
+            if(after >= content.size() || !isBlank(content[after]))
+                continue;
+        }
+        else if(content.compare(after, separator.size(), separator) != 0)
             continue;
+        else
+            after += separator.size();
 
-        // A definition reaches '{' before any ';'. Between the name and the brace there is
-        // nothing, "final", or a base clause; anything else ("struct Foo foo{}") is a variable.
-        const std::size_t open = content.find_first_of("{;", nameEnd);
-        if(open == std::string::npos || content[open] != '{')
-            continue;
-        const std::size_t first = content.find_first_not_of(" \t\r\n", nameEnd);
-        if(first < open && content[first] != ':' && content.compare(first, 5, "final") != 0)
+        std::string symbol;
+        std::size_t nameStart = 0, open = 0;
+        if(!parseDeclaration(content, after, symbol, nameStart, open))
             continue;
 
         symbols[symbol].clear();
@@ -359,8 +453,11 @@ int main(int argc, char* argv[])
         return usage(argv[0]);
 
     std::string path(argv[1]);
-    identifier = argv[2];
-    identifier += argv[3];
+    keyword = argv[2];
+    separator = argv[3];
+    identifier = keyword + separator;
+    if(keyword.empty())
+        return usage(argv[0]);
 
     for(int i = 4; i < argc; i++)
     {

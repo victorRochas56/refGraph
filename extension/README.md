@@ -84,8 +84,12 @@ with the workspace folder as working directory.
 ## What the scanner counts
 
 Comments and string literals are ignored. A declaration is `<keyword><separator>Name` followed by
-`{`, optionally after `final` or a base clause (`: public Base`); `struct Name;` and
-`struct Name var{}` are not declarations. A reference is a whole identifier token equal to a known
+`{`, optionally after `final` or a base clause (`: public Base`); `struct Name;`,
+`struct Name var{}`, `struct Name make() {}` and `class Outer::Inner {}` are not declarations. A
+whitespace separator matches any run of whitespace, newlines included. Decorations between the
+separator and the name are skipped: all-caps export macros (`class MYLIB_API Name`), anything
+followed by parentheses (`alignas(16)`, `__declspec(dllexport)`, `__attribute__((visibility("default")))`)
+and `[[attributes]]`. A reference is a whole identifier token equal to a known
 symbol, wherever it appears (`Name*`, `vector<Name>`, `Name::x` all count; `MyName` does not).
 The declaration's own name is not a reference. A reference inside another declaration's body is
 recorded as that declaration *using* the symbol (`uses` in the JSON), which the split view relies on.
