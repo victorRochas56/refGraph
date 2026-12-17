@@ -229,7 +229,7 @@ void findDeclarations(const std::filesystem::path& file)
         pos != std::string::npos;
         pos = content.find(keyword, pos + keyword.size()))
     {
-        line += std::count(content.begin() + lineCursor, content.begin() + pos, '\n');
+        line += static_cast<uint32_t>(std::count(content.begin() + lineCursor, content.begin() + pos, '\n'));
         lineCursor = pos;
 
         // the keyword itself must start a token ("mystruct Foo" is not a declaration)
